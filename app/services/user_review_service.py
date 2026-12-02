@@ -1,116 +1,151 @@
-from typing import List
 from fastapi import HTTPException, status
-from app.database import db
-from app.schemas.user import UserCreate, UserUpdate
-from app.schemas.review import ReviewCreate
+from sqlalchemy import select
+
+from app.models import Booking, Item, Review, User
+from app.security import hash_password
+from app.services.common import get_record, write_operation
 
 
 class UserReviewService:
     @staticmethod
-    def list_users() -> List[dict]:
-        return list(db.users.values())
+    def list_users(session):
+        return list(session.scalars(select(User).order_by(User.id)))
 
     @staticmethod
-    def get_user(user_id: int) -> dict:
-        user = db.users.get(user_id)
-        if not user:
+    def get_user(session, user_id: int, current_user: User):
+        if current_user.role != "admin" and current_user.id != user_id:
             raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"User with ID {user_id} not found",
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You can only access your own user profile",
             )
+        return get_record(session, User, user_id)
+
+    @staticmethod
+    @write_operation
+    def create_user(session, payload):
+        normalized_email = str(payload.email).lower()
+        if session.scalar(select(User.id).where(User.email == normalized_email)):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="A user with this email already exists",
+            )
+        if session.scalar(select(User.id).where(User.student_id == payload.student_id)):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="A user with this student_id already exists",
+            )
+        data = payload.model_dump(exclude={"password"})
+        data["email"] = normalized_email
+        data["password_hash"] = hash_password(payload.password)
+        user = User(**data)
+        session.add(user)
+        session.flush()
         return user
 
     @staticmethod
-    def create_user(payload: UserCreate) -> dict:
-        for u in db.users.values():
-            if u["email"].lower() == payload.email.lower():
+    @write_operation
+    def update_user(session, user_id: int, payload, current_user: User):
+        is_admin = current_user.role == "admin"
+        if not is_admin and current_user.id != user_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You can only update your own profile",
+            )
+
+        data = payload.model_dump(exclude_unset=True)
+        if not is_admin and ("role" in data or "is_active" in data):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only administrators can modify user role or active status",
+            )
+        if current_user.id == user_id and data.get("is_active") is False:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Administrators cannot deactivate their own account",
+            )
+        if is_admin and current_user.id == user_id and data.get("role", "admin") != "admin":
+            # Bug fix: an admin could demote themselves and leave the system without administrators.
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Administrators cannot remove their own admin role",
+            )
+
+        user = get_record(session, User, user_id, lock=True)
+        if "email" in data:
+            normalized_email = str(data["email"]).lower()
+            existing_id = session.scalar(
+                select(User.id).where(User.email == normalized_email, User.id != user_id)
+            )
+            if existing_id is not None:
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
                     detail="A user with this email already exists",
                 )
-            if u["student_id"] == payload.student_id:
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail="A user with this student ID already exists",
-                )
-
-        db.user_seq += 1
-        new_user = {
-            "id": db.user_seq,
-            "name": payload.name,
-            "email": payload.email,
-            "student_id": payload.student_id,
-            "rating": 0.0,
-            "reviews_count": 0,
-        }
-        db.users[db.user_seq] = new_user
-        return new_user
-
-    @staticmethod
-    def update_user(user_id: int, payload: UserUpdate) -> dict:
-        user = UserReviewService.get_user(user_id)
-        update_data = payload.model_dump(exclude_unset=True)
-        if "email" in update_data:
-            for uid, u in db.users.items():
-                if uid != user_id and u["email"].lower() == update_data["email"].lower():
-                    raise HTTPException(
-                        status_code=status.HTTP_409_CONFLICT,
-                        detail="Email is already taken by another user",
-                    )
-        user.update(update_data)
+            data["email"] = normalized_email
+        if "password" in data:
+            data["password_hash"] = hash_password(data.pop("password"))
+        for key, value in data.items():
+            setattr(user, key, value)
         return user
 
     @staticmethod
-    def create_review(payload: ReviewCreate) -> dict:
-        booking = db.bookings.get(payload.booking_id)
-        if not booking:
+    @write_operation
+    def delete_user(session, user_id: int, current_user: User):
+        if current_user.role != "admin":
             raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Booking with ID {payload.booking_id} not found",
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only administrators can delete users",
             )
-        if booking["borrower_id"] != payload.reviewer_id:
+        if current_user.id == user_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Administrators cannot delete their own account",
+            )
+        user = get_record(session, User, user_id, lock=True)
+        has_items = session.scalar(select(Item.id).where(Item.owner_id == user_id).limit(1))
+        has_bookings = session.scalar(select(Booking.id).where(Booking.borrower_id == user_id).limit(1))
+        if has_items or has_bookings:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Cannot delete user with existing items or bookings",
+            )
+        session.delete(user)
+
+    @staticmethod
+    @write_operation
+    def create_review(session, payload, current_user: User):
+        booking = get_record(session, Booking, payload.booking_id)
+        item = get_record(session, Item, booking.item_id, lock=True)
+        session.refresh(booking)
+        if booking.borrower_id != current_user.id:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Only the borrower of this booking can leave a review",
             )
-        if booking["status"] != "returned":
+        if booking.status != "returned":
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Reviews can only be submitted after the item is returned",
             )
-        if any(r["booking_id"] == payload.booking_id for r in db.reviews.values()):
+        if session.scalar(select(Review.id).where(Review.booking_id == booking.id)):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="A review for this booking already exists",
             )
-
-        item = db.items[booking["item_id"]]
-        owner = db.users[item["owner_id"]]
-
-        db.review_seq += 1
-        new_review = {
-            "id": db.review_seq,
-            "booking_id": payload.booking_id,
-            "item_id": item["id"],
-            "reviewer_id": payload.reviewer_id,
-            "rating": payload.rating,
-            "comment": payload.comment,
-            "condition_on_return": payload.condition_on_return,
-        }
-        db.reviews[db.review_seq] = new_review
-
-        item["condition"] = payload.condition_on_return
-        total_score = owner["rating"] * owner["reviews_count"] + payload.rating
-        owner["reviews_count"] += 1
-        owner["rating"] = round(total_score / owner["reviews_count"], 2)
-
-        return new_review
+        review = Review(**payload.model_dump())
+        session.add(review)
+        item.condition = payload.condition_on_return
+        session.flush()
+        return review
 
     @staticmethod
-    def list_item_reviews(item_id: int) -> List[dict]:
-        if item_id not in db.items:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Item with ID {item_id} not found",
+    def list_item_reviews(session, item_id: int):
+        get_record(session, Item, item_id)
+        return list(
+            session.scalars(
+                select(Review)
+                .join(Booking)
+                .where(Booking.item_id == item_id)
+                .order_by(Review.id)
             )
-        return [r for r in db.reviews.values() if r["item_id"] == item_id]
+        )
